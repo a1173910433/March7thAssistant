@@ -21,6 +21,7 @@ from module.screen import screen
 from tasks.base.base import Base
 from tasks.base.list_drag import drag_list
 from tasks.base.task_steps import GameRecoveryError
+from tasks.weekly import currency_wars_devlog as devlog
 from tasks.weekly import currency_wars_strategy as strategy
 from tasks.weekly.currency_wars_equipment import EquipmentOption, equipment_order
 from tasks.weekly import currency_wars_ui as ui
@@ -200,6 +201,10 @@ class CurrencyWarsOpeningBlocked(CurrencyWarsRestartRequested):
     """开局已确认缺少可用前台。"""
 
 
+class CurrencyWarsDevStop(CurrencyWarsError):
+    """开发模式定点停机（如 MARCH7TH_CW_STOP_STAGE=1-3），不按失败处理。"""
+
+
 @dataclass(frozen=True)
 class ReserveSaleAttempt:
     unit: str
@@ -291,6 +296,7 @@ class CurrencyWars:
         # 刚买下的卡，以及本局读过详情的角色是否算输出。下次读盘只多出这一张时按商店的姓名记下，不再打开详情。
         self.purchased_card = None
         self.unit_outputs: dict[str, bool] = {}
+        self.unit_roles: dict[str, tuple[bool, bool]] = {}
         self.halo_candidate = None
         self.halo_identity_retries: dict[str, int] = {}
         self.tea_menu_fallback = None
@@ -319,6 +325,9 @@ class CurrencyWars:
         self.weekly_score = None
         self.weekly_reward_pending = False
         self._start_match_sent = False
+        self.devlog = devlog.CurrencyWarsDevLogger(enabled=False)
+        self.dev_stop_stage: str | None = None
+        self.dev_stop_abandon: bool = False
         self.supply_attempted: dict[int, tuple[int, int] | None] = {}
         self._reset_supply()
 
@@ -1378,9 +1387,13 @@ class CurrencyWars:
             output = False
             if previous is not None:
                 name, output = previous[1], previous[2]
+                if name and name in self.unit_roles:
+                    front, back = self.unit_roles[name]
             elif bought is not None and bought[0] == key and (front or back):
-                # 站位和认过的卡一样取卡面标记。
+                # 站位和认过的卡一样取卡面标记；已从详情核对过的角色直接沿用精确前后台定位。
                 name, output = bought[1], bought[2]
+                if name and name in self.unit_roles:
+                    front, back = self.unit_roles[name]
                 self.slot_cache[key] = SlotIdentity(portrait, name, output, mark.copy())
                 log.debug(f"{frame.stage}备战席第 {slot.index + 1} 格是刚买下的{name}，沿用商店里的姓名，不再打开详情")
             elif front or back:
@@ -1418,9 +1431,37 @@ class CurrencyWars:
                 if slot.zone == "bench" and detail.employee_deployment_locked():
                     slot = replace(slot, blocked=True)
                     self.slot_cache.pop(key, None)
+                role = detail.find("前后台", "前台", "后台", area=ui.DETAIL_ROLE, contains=True)
+                raw_name = detail.employee_name()
+                known_names = strategy.S2_EMPLOYEE_COSTS.keys() | strategy.COSTS.keys() | strategy.SPECIAL
+
+                def detail_settled(f):
+                    if f.page != Page.DETAIL:
+                        return True
+                    n = f.employee_name()
+                    r = f.find("前后台", "前台", "后台", area=ui.DETAIL_ROLE, contains=True)
+                    if not (n and n in known_names and r is not None):
+                        return False
+                    # 站在前台的通用卡在淡入首帧可能把「前后台」截成「后台」，与当前站位矛盾时等待下一帧稳定。
+                    if slot.zone == "front" and "前" not in r.text:
+                        return False
+                    if slot.zone == "back" and "后" not in r.text:
+                        return False
+                    return True
+
+                if not slot.blocked and not detail_settled(detail):
+                    # 详情面板淡入首帧常出现角色名缺失/半透明错字(如「赢重」)或前后台标签截断，短等下一帧稳定后再读取。
+                    settled = self._wait(detail_settled, 0.9)
+                    if settled is not None:
+                        if settled.page != Page.DETAIL:
+                            return settled, None
+                        detail = settled
+                        role = detail.find("前后台", "前台", "后台", area=ui.DETAIL_ROLE, contains=True)
                 name = detail.employee_name(local=True) if not slot.blocked else None
-                if role := detail.find("前台", "后台", "前后台", area=ui.DETAIL_ROLE):
+                if role is not None:
                     front, back = "前" in role.text, "后" in role.text
+                    if name:
+                        self.unit_roles[name] = (front, back)
                 if name:
                     output = detail.employee_output(allow_dual=True) if self.lineup else detail.employee_output()
                     self.unit_outputs[name] = output
@@ -1815,16 +1856,24 @@ class CurrencyWars:
                 and any(slot.zone == "front" and slot.occupied for slot in frame.slots()))
 
     def _gather(self, frame):
-        opening = self.default_strategy and frame.stage == "1-1" and frame.capacity and frame.capacity[0] == 0
+        opening = (
+            (self.default_strategy or self._use_opening_interest(frame.stage))
+            and frame.stage == "1-1" and frame.capacity and frame.capacity[0] == 0
+        )
         stage = frame.stage
 
         def reward_orbs(f):
             return f.reward_orbs() or (f.opening_orbs() if opening else ())
 
-        if opening and not any(slot.occupied for slot in frame.bench_slots()) and not reward_orbs(frame):
+        if opening and (
+            frame.has("开局补给")
+            or (not any(slot.occupied for slot in frame.bench_slots()) and not reward_orbs(frame))
+        ):
             fresh = self._wait(
                 lambda f: f.page in PREP_OVERLAYS or f.page == Page.BOARD and (
-                    f.stage != stage or reward_orbs(f) or any(slot.occupied for slot in f.bench_slots())),
+                    f.stage != stage
+                    or (not f.has("开局补给")
+                        and (reward_orbs(f) or any(slot.occupied for slot in f.bench_slots())))),
                 5,
             )
             if fresh is not None:
@@ -2102,7 +2151,20 @@ class CurrencyWars:
         except CurrencyWarsReadTimeout:
             return self.frame or frame
         if frame.page == Page.SHOP and frame.stage == stage:
-            self._remember_catalog(frame, stage, frame.offers, self.stage_refreshes.get(stage, 0))
+            offers = frame.offers
+            self._remember_catalog(frame, stage, offers, self.stage_refreshes.get(stage, 0))
+            if self.devlog.enabled:
+                self.devlog.emit(
+                    "shop_snapshot",
+                    stage=stage,
+                    summary=(
+                        f"商店快照(自动展开)：金={frame.gold} 刷新费={frame.shop_refresh_price} "
+                        f"牌面={[f'{o.name}({o.cost}g,{devlog._role_tag(o.front, o.back)})' for o in offers]}"
+                    ),
+                    gold=frame.gold,
+                    refresh_price=frame.shop_refresh_price,
+                    offers=devlog.serialize_offers(offers),
+                )
         return frame
 
     def _shop(self, frame, board, refreshes, *, experience_price=None):
@@ -2117,7 +2179,7 @@ class CurrencyWars:
             if self.default_strategy:
                 offer = strategy.default_front_offer(shop_board, offers)
             else:
-                skipped = {} if board.lineup and log.logger.isEnabledFor(DEBUG) else None
+                skipped = {} if board.lineup and (log.logger.isEnabledFor(DEBUG) or self.devlog.enabled) else None
                 offer = strategy.shop_purchase(shop_board, offers, experience_price=experience_price, skipped=skipped)
                 if skipped is not None:
                     selected = f"本轮选中{offer.name}（第 {offer.column + 1} 栏）" if offer else "本轮没有购买计划"
@@ -2127,6 +2189,18 @@ class CurrencyWars:
                         details.append("未识别到商品")
                     mode_name = ui.MODE_NAMES.get(self.mode, "模式未确认")
                     log.debug(f"货币战争 {mode_name} {board.stage} 商店，" + "；".join([selected, *details]))
+                if self.devlog.enabled:
+                    self.devlog.emit(
+                        "shop_decision",
+                        stage=board.stage,
+                        summary=f"金={shop_board.gold} {selected} | 牌面={[f'{o.name}({o.cost}g)' for o in offers]}",
+                        image=getattr(frame, "image", None),
+                        gold=shop_board.gold,
+                        refreshes=refreshes,
+                        offers=devlog.serialize_offers(offers),
+                        chosen={"col": offer.column + 1, "name": offer.name, "cost": offer.cost, "stars": offer.stars} if offer else None,
+                        skipped={f"col{c.column + 1}:{c.name}": r for c, r in (skipped or {}).items()},
+                    )
             if offer:
                 before = frame
                 minimum_gold = before.gold - offer.cost
@@ -3048,14 +3122,36 @@ class CurrencyWars:
             return detail, False
         name = slot.unit.name if identified else detail.employee_name()
 
+        block_logged = None
+
         def sell(f):
+            nonlocal block_logged
             current = f.employee_name(local=identified)
-            if (f.preparation_banner or f.shop_open or f.employee_deployment_locked()
-                    or (current or name) in strategy.SPECIAL
-                    or (name and current and current != name)
-                    or any(mark.std(axis=(0, 1)).max() >= 24 for mark in f.equipped_slots())):
+            reason = None
+            if f.preparation_banner:
+                reason = "preparation_banner"
+            elif f.shop_open:
+                reason = "shop_open"
+            elif f.employee_deployment_locked():
+                reason = "deployment_locked"
+            elif (current or name) in strategy.SPECIAL:
+                reason = f"special({current or name})"
+            elif name and current and current != name:
+                reason = f"name_mismatch({current}!={name})"
+            else:
+                slot_stds = tuple(round(float(mark.std(axis=(0, 1)).max()), 1) for mark in f.equipped_slots())
+                # 与 currency_wars_ui.equipped_names / equipment_full 统一采用 28 阈值，避免高对比度空装备格（如真珠）误判。
+                if any(std >= 28 for std in slot_stds):
+                    reason = f"equipped_slot_std={slot_stds}"
+            if reason is not None:
+                if reason != block_logged:
+                    block_logged = reason
+                    log.debug(f"{before.stage}出售{name or slot.unit.name}暂未放行：{reason}")
                 return None
             point = ui.point(f.find("出售", area=ui.DETAIL_SELL))
+            if point is None and block_logged != "no_sell_button":
+                block_logged = "no_sell_button"
+                log.debug(f"{before.stage}出售{name or slot.unit.name}暂未放行：未识别出售按钮")
             return (point,) if point is not None else None
 
         def cleared(f):
@@ -3077,7 +3173,26 @@ class CurrencyWars:
             return self._tap(f, point, mark_sent=mark_sent, before_click=mark_sale)
 
         if not sell(detail):
-            return self._close_detail(detail), False
+            # 详情面板淡入首帧「出售」按钮尚未渲染完毕时，名字(如「托柏」)与空装备格(半透明透底)均不可信；
+            # 只要尚未确认禁售锁且未见「出售」，先短等下一帧稳定再复核。
+            if (
+                not detail.preparation_banner
+                and not detail.shop_open
+                and not detail.employee_deployment_locked()
+                and detail.find("出售", area=ui.DETAIL_SELL) is None
+            ):
+                settled = self._wait(
+                    lambda f: f.page != Page.DETAIL
+                    or f.find("出售", area=ui.DETAIL_SELL) is not None
+                    or f.employee_deployment_locked(),
+                    1.0,
+                )
+                if settled is not None:
+                    detail = settled
+                    if detail.page != Page.DETAIL:
+                        return detail, False
+            if not sell(detail):
+                return self._close_detail(detail), False
         message = f"出售{name}后未确认腾出备战位" if identified else "出售候补后未确认备战格变化"
         frame = self._action(detail, sell, send, advanced, message, seconds=8 if identified else 4, attempts=1)
         if cleared(frame) and self.reserve_sales.get(key) is not previous:
@@ -3085,7 +3200,17 @@ class CurrencyWars:
             # 腾出的备战位随后可能放进新卡，旧姓名不再适用。
             self.slot_cache.pop((slot.zone, slot.index), None)
             self.preparation_progress += 1
-            log.info(f"已出售多余角色{name or slot.unit.name}")
+            sold_name = name or slot.unit.name
+            log.info(f"已出售多余角色{sold_name}")
+            if self.devlog.enabled:
+                self.devlog.emit(
+                    "card_sale",
+                    stage=before.stage,
+                    summary=f"售出 {sold_name}（{slot.zone}[{slot.index}]），金 {before.gold}→{frame.gold}",
+                    slot={"zone": slot.zone, "idx": slot.index, "name": sold_name},
+                    gold_before=before.gold,
+                    gold_after=frame.gold,
+                )
             return frame, True
         if frame.page == Page.SHOP or frame.page == Page.BENCH_FULL and frame.shop_open:
             log.info("出售期间商店展开，关闭后重新读取棋盘")
@@ -3337,6 +3462,329 @@ class CurrencyWars:
                 details.append(f"第 {slot.index + 1} 格{name}（{reason}）")
             log.debug(f"货币战争 {mode_name} {stage} 备战席{context}，" + "；".join(details))
 
+    def _use_opening_interest(self, stage):
+        """常规模式（标准博弈）1-1/1-2 极限吃息开局开关：开启走极限吃息，关闭走其他开局策略。"""
+        return (
+            not self.default_strategy
+            and self.mode == "normal"
+            and stage in strategy.OPENING_INTEREST_STAGES
+            and bool(cfg.get_value("currencywars_opening_interest_enable", False))
+        )
+
+    def _buy_opening_front_offer(self, frame, board, offer):
+        """在已展开且稳定的商店画面买入一张开局最低费前台卡并收起商店。"""
+        before = frame
+        minimum_gold = before.gold - offer.cost
+
+        def same_offer(f):
+            return next((card for card in f.offers if (card.name, card.cost, card.column)
+                         == (offer.name, offer.cost, offer.column) and card.stars == offer.stars), None)
+
+        def locate(f):
+            if f.gold == before.gold and (card := same_offer(f)) is not None and card.front:
+                return (card.point,)
+
+        def sold(f):
+            return (f.page == Page.SHOP and f.shop_changed(before, offer.column)
+                    and same_offer(f) is None
+                    and (f.gold == minimum_gold or f.shop_slot_empty(offer.column)))
+
+        frame = self._action(
+            frame, locate, self._tap,
+            lambda f: f.page in PREP_OVERLAYS - {Page.SHOP} or sold(f),
+            f"开局购买前台卡{offer.name}后未确认扣费和商店卡位变化", seconds=8, attempts=1,
+        )
+        if frame.page != Page.SHOP:
+            return frame, False
+        balance = frame.gold
+        frame = self._close_shop(frame)
+        if frame.page == Page.BOARD and (balance is None or balance < minimum_gold
+                                         or frame.gold is not None and frame.gold < minimum_gold):
+            frame = self._expect(
+                lambda f: f.page in PREP_OVERLAYS or f.page == Page.BOARD
+                and f.gold is not None and f.gold >= minimum_gold,
+                8, f"{offer.name}卡位已售空，未确认剩余金币至少 {minimum_gold}",
+            )
+        if frame.page == Page.BOARD and frame.gold is not None:
+            balance = frame.gold
+        confirmed = balance is not None and balance >= minimum_gold
+        if confirmed:
+            log.info(f"{board.stage}开局补前台：已购买{offer.name}（{offer.cost} 金），金币 {before.gold} → {balance}")
+            if offer.back is not None and offer.name not in self.unit_roles:
+                self.unit_roles[offer.name] = (offer.front, offer.back)
+            self.purchased_card = PurchasedCard(
+                board.stage, offer.name, frozenset(slot.index for slot in board.empty_bench),
+            )
+        return frame, confirmed
+
+    def _prepare_opening_interest(self, frame):
+        """常规模式 1-1 / 1-2 极限吃息开局：
+        Phase A：手里没有可用前台卡时，先买商店最低费前台卡（缺位/缺钱/商店全后台时先卖卡凑钱腾格或破例刷新）；
+        Phase B：保底留 >=1 张前台卡，按精确子集最小化卖出可售卡冲更高利息档（排除不可售/带装备/高星卡）；
+        Phase C：剩余棋子尽量摆上场（确保前台 >=1 人），跳过配装与常规 D 牌/升本循环直接点出战（未满编自动确认）。
+        """
+        stage = frame.stage
+        refreshes = self.stage_refreshes.get(stage, 0)
+        failed_sales = set()
+
+        def filtered_board(b):
+            if not failed_sales:
+                return b
+            return replace(b, slots=tuple(
+                replace(s, blocked=True) if (s.zone, s.index) in failed_sales else s
+                for s in b.slots
+            ))
+
+        frame, board = self._read_board(frame)
+        if board is None or board.stage != stage:
+            return frame
+        self.devlog.track_stage_transition(stage, gold=board.gold, hp=board.hp, board=board, image=getattr(frame, "image", None))
+        self.devlog.emit_board("opening_start", board, note="进入1-1/1-2吃息开局")
+
+        # 开发模式审计：若已有前台卡（Phase A 不会主动开商店），顺带记录本节点商店牌面（角色/价格/前后排），绝不买卡或刷新。
+        if self.devlog.enabled and strategy.opening_has_front(board):
+            if self.shop_catalog is not None and self.shop_catalog.stage == stage:
+                offers = self.shop_catalog.offers
+                self.devlog.emit(
+                    "opening_shop_snapshot",
+                    stage=stage,
+                    summary=(
+                        f"开局商店快照(缓存)：金={board.gold} 刷新费={self.shop_catalog.refresh_price} "
+                        f"牌面={[f'{o.name}({o.cost}g,{devlog._role_tag(o.front, o.back)})' for o in offers]}"
+                    ),
+                    gold=board.gold,
+                    refresh_price=self.shop_catalog.refresh_price,
+                    offers=devlog.serialize_offers(offers),
+                )
+            else:
+                try:
+                    snap_frame = self._open_shop(frame)
+                    if snap_frame.page == Page.SHOP:
+                        snap_frame = self._settle_shop(snap_frame)
+                        if snap_frame.page == Page.SHOP and snap_frame.stage in (None, stage):
+                            offers = snap_frame.offers
+                            self._remember_catalog(snap_frame, stage, offers, refreshes)
+                            self.devlog.emit(
+                                "opening_shop_snapshot",
+                                stage=stage,
+                                summary=(
+                                    f"开局商店快照：金={snap_frame.gold} 刷新费={snap_frame.shop_refresh_price} "
+                                    f"牌面={[f'{o.name}({o.cost}g,{devlog._role_tag(o.front, o.back)})' for o in offers]}"
+                                ),
+                                image=getattr(snap_frame, "image", None),
+                                gold=snap_frame.gold,
+                                refresh_price=snap_frame.shop_refresh_price,
+                                offers=devlog.serialize_offers(offers),
+                            )
+                        frame = self._close_shop(snap_frame)
+                        if frame.page != Page.BOARD or frame.stage != stage:
+                            return frame
+                    else:
+                        return snap_frame
+                except CurrencyWarsRecoverable as error:
+                    frame = self._recover_preparation(stage, "开局商店快照", error)
+                    if frame.page != Page.BOARD or frame.stage != stage:
+                        return frame
+
+        # Phase A: 若手里与场上均无可用前台卡，先从商店购入最低费前台卡。
+        for _ in range(10):
+            if strategy.opening_has_front(board):
+                break
+            try:
+                shop_frame = self._open_shop(frame)
+                if shop_frame.page != Page.SHOP:
+                    return shop_frame
+                shop_frame = self._settle_shop(shop_frame)
+                if shop_frame.page != Page.SHOP or shop_frame.stage not in (None, stage):
+                    return shop_frame
+            except CurrencyWarsRecoverable as error:
+                frame = self._recover_preparation(stage, "开局商店", error)
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                break
+
+            gold = shop_frame.gold if shop_frame.gold is not None else board.gold
+            shop_board = replace(filtered_board(board), gold=gold)
+            cheapest = strategy.opening_cheapest_front_offer(shop_frame.offers)
+            if self.devlog.enabled:
+                self.devlog.emit(
+                    "opening_phase_a",
+                    stage=stage,
+                    summary=(
+                        f"无前台补位：金={gold} 空备战={len(shop_board.empty_bench)} "
+                        f"最低前台={f'{cheapest.name}({cheapest.cost}g)' if cheapest else '无'} "
+                        f"刷新费={shop_frame.shop_refresh_price} "
+                        f"商店={[f'{o.name}({o.cost}g,{devlog._role_tag(o.front, o.back)})' for o in shop_frame.offers]}"
+                    ),
+                    image=getattr(shop_frame, "image", None),
+                    gold=gold,
+                    empty_bench=len(shop_board.empty_bench),
+                    refresh_price=shop_frame.shop_refresh_price,
+                    offers=devlog.serialize_offers(shop_frame.offers),
+                    cheapest_front=(
+                        {"col": cheapest.column + 1, "name": cheapest.name, "cost": cheapest.cost}
+                        if cheapest else None
+                    ),
+                )
+
+            if cheapest is not None:
+                if gold is not None and gold >= cheapest.cost and shop_board.has_bench_space:
+                    try:
+                        frame, bought = self._buy_opening_front_offer(shop_frame, shop_board, cheapest)
+                    except CurrencyWarsRecoverable as error:
+                        frame = self._recover_preparation(stage, "开局买前台", error)
+                        bought = False
+                    if frame.page != Page.BOARD or frame.stage != stage:
+                        return frame
+                    frame, board = self._read_board(frame)
+                    if board is None or board.stage != stage:
+                        return frame
+                    if bought:
+                        break
+                    continue
+
+                # 缺位或钱不够买最低费前台卡：先收起商店，卖最便宜可售卡凑钱/腾格后再买。
+                frame = self._close_shop(shop_frame)
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                victim = strategy.opening_emergency_sell(shop_board)
+                if victim is None:
+                    log.warning(f"{stage}开局无前台卡且无法凑钱/腾格购入{cheapest.name}，停止补前台")
+                    break
+                frame, sold = self._sell_reserve(frame, victim, identified=True)
+                if not sold:
+                    failed_sales.add((victim.zone, victim.index))
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                frame, board = self._read_board(frame)
+                if board is None or board.stage != stage:
+                    return frame
+                continue
+
+            # 商店 5 张全是后台卡：仅在总资产够「刷新费 + 至少 1 金买前台」时破例刷新。
+            price = shop_frame.shop_refresh_price
+            sellable_total = sum(
+                p for s in shop_board.slots if (p := strategy.opening_sell_price(s)) is not None
+            )
+            if price is None or price < 0 or gold is None:
+                frame = self._close_shop(shop_frame)
+                break
+            if price > 0 and gold + sellable_total < price + 1:
+                log.warning(f"{stage}开局商店无前台卡且总资产 {gold + sellable_total} 不足刷新并买卡，退出补前台")
+                frame = self._close_shop(shop_frame)
+                break
+            if gold >= price:
+                shop_frame, pressed = self._refresh_shop(shop_frame, price, refreshes, stage)
+                refreshes += int(pressed)
+                if shop_frame.page != Page.SHOP:
+                    return shop_frame
+                frame = self._close_shop(shop_frame)
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                frame, board = self._read_board(frame)
+                if board is None or board.stage != stage:
+                    return frame
+                continue
+            # 钱不够刷新但卖卡后够「刷新 + 1 金」：先收起商店卖卡凑钱。
+            frame = self._close_shop(shop_frame)
+            if frame.page != Page.BOARD or frame.stage != stage:
+                return frame
+            victim = strategy.opening_emergency_sell(shop_board)
+            if victim is None:
+                break
+            frame, sold = self._sell_reserve(frame, victim, identified=True)
+            if not sold:
+                failed_sales.add((victim.zone, victim.index))
+            if frame.page != Page.BOARD or frame.stage != stage:
+                return frame
+            frame, board = self._read_board(frame)
+            if board is None or board.stage != stage:
+                return frame
+
+        if frame.page != Page.BOARD or frame.stage != stage:
+            return frame
+
+        # Phase B: 至少已有 1 张前台卡后，最小化卖出多余可售卡冲更高利息线。
+        if self.devlog.enabled:
+            analysis = devlog.analyze_opening_board(filtered_board(board))
+            plan_txt = [f"{x['name']}({x['price']}g)" for x in analysis["planned_sales"]] or "不卖"
+            self.devlog.emit(
+                "opening_phase_b",
+                stage=stage,
+                summary=(
+                    f"吃息演算：金={analysis['gold']}(档{analysis['cur_tier']}) "
+                    f"可售总额={analysis['sellable_total']} 最高可达={analysis['max_possible_gold']} "
+                    f"计划卖出={plan_txt} "
+                    f"预期={analysis['expected_gold_after']}(档{analysis['expected_tier_after']}) "
+                    f"排除={len(analysis['unsellable'])}张"
+                ),
+                analysis=analysis,
+            )
+        for _ in range(10):
+            sales = strategy.opening_interest_sales(filtered_board(board))
+            if not sales:
+                break
+            victim = sales[0]
+            log.info(
+                f"{stage}开局吃息：当前 {board.gold} 金，出售 {victim.unit.name}"
+                f"（目标凑齐更高利息线，计划待售 {[s.unit.name for s in sales]}）"
+            )
+            try:
+                frame, sold = self._sell_reserve(frame, victim, identified=True)
+            except CurrencyWarsRecoverable as error:
+                failed_sales.add((victim.zone, victim.index))
+                frame = self._recover_preparation(stage, "开局吃息售卡", error)
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                frame, board = self._read_board(frame)
+                if board is None or board.stage != stage:
+                    return frame
+                continue
+            if not sold:
+                failed_sales.add((victim.zone, victim.index))
+            if frame.page != Page.BOARD or frame.stage != stage:
+                return frame
+            frame, board = self._read_board(frame)
+            if board is None or board.stage != stage:
+                return frame
+
+        # Phase C: 将留下的棋子尽量上阵（确保前台 >=1 人就绪），跳过配装直接出战。
+        for _ in range(12):
+            moves = strategy.opening_deployment_moves(board)
+            if not moves:
+                break
+            source, destination = moves[0]
+            try:
+                frame = self._move(frame, board, source, destination)
+            except CurrencyWarsRecoverable as error:
+                frame = self._recover_deployment(board, error)
+                if frame.page != Page.BOARD or frame.stage != stage:
+                    return frame
+                break
+            if frame.page != Page.BOARD or frame.stage != stage:
+                return frame
+            frame, board = self._read_board(frame)
+            if board is None or board.stage != stage:
+                return frame
+
+        fight = frame.board_advance
+        if fight is None or (fight.text == "出战" and not board.front_count):
+            raise CurrencyWarsActionUnready(f"{stage}开局吃息备战结束时未确认出战按钮或前台角色")
+        if fight.text == "出战" and board.used > board.capacity:
+            raise CurrencyWarsActionUnready(f"{stage}开局吃息部署人数仍超过上限")
+        self.devlog.emit_board(
+            "opening_phase_c",
+            board,
+            note=f"开局出战({fight.text}, 未满编={board.used < board.capacity})",
+            image=getattr(frame, "image", None),
+            advance_text=fight.text,
+            under_capacity=(board.used < board.capacity),
+        )
+        self.devlog.mark_stage_exit(stage, gold=board.gold, hp=board.hp)
+        if fight.text == "选择主角":
+            return self._enter_halo(frame, board)
+        return self._advance_board(frame, fight)
+
     def _prepare(self, frame):
         stage = frame.stage
         if stage and self.pointer_parked_stage != stage:
@@ -3352,6 +3800,8 @@ class CurrencyWars:
         frame, ready = self._collect_preparation_rewards(frame)
         if not ready:
             return frame
+        if self._use_opening_interest(stage):
+            return self._prepare_opening_interest(frame)
         if self.default_strategy:
             frame = self._prepare_default_team(frame)
             if frame.page != Page.BOARD or frame.stage != stage:
@@ -3369,10 +3819,12 @@ class CurrencyWars:
         shop_space_checks = 0
         try_experience = try_disassembly = True
 
-        for _ in range(64 if self.lineup else 40):
+        for iteration in range(64 if self.lineup else 40):
             frame, board = self._read_board(frame)
             if board is None or board.stage != stage:
                 return frame
+            if iteration == 0:
+                self.devlog.track_stage_transition(stage, gold=board.gold, hp=board.hp, board=board, image=getattr(frame, "image", None))
             if self.held_deployment is not None and not self.deployment_moves:
                 frame = self._recover_deployment(board, CurrencyWarsActionUnready("暂存角色的布阵计划需要重读"))
                 if frame.page != Page.BOARD or frame.stage != stage:
@@ -3560,6 +4012,8 @@ class CurrencyWars:
             raise CurrencyWarsActionUnready("备战结束时未确认可推进按钮或前台角色")
         if fight.text == "出战" and board.used > board.capacity:
             raise CurrencyWarsActionUnready("部署人数仍超过上限")
+        self.devlog.emit_board("prep_exit", board, note=f"备战结束({fight.text})", image=getattr(frame, "image", None))
+        self.devlog.mark_stage_exit(stage, gold=board.gold, hp=board.hp)
         if fight.text == "选择主角":
             return self._enter_halo(frame, board)
         return self._advance_board(frame, fight)
@@ -3956,18 +4410,23 @@ class CurrencyWars:
         submitted_frame = None
         submitted_titles = ()
         previous_titles = None
+        picked_label = None
 
         def same_investment(f):
             return f.page == Page.CHOICE and f.choice == title and (stage is None or f.stage in (None, stage))
 
         def option(f, _):
+            nonlocal picked_label
             if previous_titles is not None:
                 return None
             if candidate := self._choice_option(f):
+                picked_label = candidate.text
                 return candidate
             blocked = self._blacklisted_investment_columns(f)
             for column in (1, 0, 2):
                 if column not in blocked:
+                    titles_now = f.investment_titles()
+                    picked_label = titles_now[column] or f"第{column + 1}列"
                     return ui.Label("投资卡牌", f.investment_card_point(column))
             return None
 
@@ -3975,6 +4434,17 @@ class CurrencyWars:
             nonlocal submitted_frame, submitted_titles
             submitted_frame = f
             submitted_titles = f.investment_titles()
+            if self.devlog.enabled:
+                opts = [t for t in submitted_titles if t]
+                self.devlog.emit(
+                    "choice_investment",
+                    stage=f.stage or stage,
+                    summary=f"{title} 选择=「{picked_label or '未知'}」 候选项={opts or list(submitted_titles)}",
+                    image=getattr(f, "image", None),
+                    choice=title,
+                    selected=picked_label,
+                    options=list(submitted_titles),
+                )
 
         def enabled_confirmation(f):
             return f.investment_confirm(enabled_only=True) if previous_titles is None else None
@@ -5467,6 +5937,10 @@ class CurrencyWars:
                         self.battle_auto_attempts = 0
                         self.battle_auto_retry_at = None
                     log.info(f"货币战争节点 {stage}")
+                if (dev_next := self._maybe_dev_stop(frame)) is not None:
+                    frame = dev_next
+                    prepare_failures = 0
+                    continue
                 if frame.page in (Page.BATTLE, Page.NODE_RESULT, Page.MATCH_RESULT, Page.TIMED_SHOP):
                     # 游戏内倒计时、战斗和结算有各自的时限，仍受任务总预算约束。
                     same_stage = 0
@@ -5513,7 +5987,7 @@ class CurrencyWars:
             except CurrencyWarsEquipmentReplan as error:
                 log.info(error)
                 frame = self.frame
-            except (CurrencyWarsTerminalError, CurrencyWarsRestartRequested):
+            except (CurrencyWarsTerminalError, CurrencyWarsRestartRequested, CurrencyWarsDevStop):
                 raise
             except Exception as error:
                 if before.page == Page.BOARD:
@@ -5545,8 +6019,74 @@ class CurrencyWars:
                 preparation_fallbacks = 0
             time.sleep(ACTION_POLL)
 
+    def _maybe_dev_stop(self, frame):
+        """开发模式定点停机（及可选自动退局清理）。返回非 None 表示需交回主循环先处理弹窗/等待棋盘稳定。"""
+        page = frame.page
+        stop_pages = (Page.BOARD,) if self.dev_stop_abandon else (Page.BOARD, Page.CHOICE)
+        if not (self.dev_stop_stage and frame.stage == self.dev_stop_stage and page in stop_pages):
+            return None
+        extra = {"page": page.value, "abandon": self.dev_stop_abandon}
+        if page == Page.CHOICE:
+            extra["choice"] = frame.choice
+            if frame.choice == "投资环境" or frame.choice in ui.INVESTMENT_CHOICES:
+                extra["options"] = list(frame.investment_titles())
+        elif page == Page.BOARD:
+            if self.dev_stop_abandon and getattr(frame, "capacity", None) is None:
+                # 刚升本的「等级提升」横幅可能短暂遮挡人数，稍等一帧再读盘，避免误计 prepare_failures 触发兜底出战。
+                settled = self._wait(
+                    lambda f: f.page != Page.BOARD or f.stage != self.dev_stop_stage or f.capacity is not None,
+                    3.0,
+                )
+                if settled is not None:
+                    frame = settled
+                    if frame.page != Page.BOARD or frame.stage != self.dev_stop_stage:
+                        return frame
+            frame, board = self._read_board(frame)
+            if self.dev_stop_abandon and (
+                board is None or frame.page != Page.BOARD or frame.stage != self.dev_stop_stage
+            ):
+                # 读盘期间若自动弹出 1-3 投资策略/商店等覆盖层，先交回主循环处理后再退局，避免卡在弹窗页。
+                return frame
+            if board is not None:
+                extra["board"] = devlog.serialize_board(board)
+                self.devlog.track_stage_transition(
+                    frame.stage, gold=board.gold, hp=board.hp, board=board, image=getattr(frame, "image", None),
+                )
+        self.devlog.emit(
+            "dev_stop_stage",
+            stage=frame.stage,
+            summary=(
+                f"抵达开发模式定点停机节点 {self.dev_stop_stage}"
+                f"（页面={frame.page.value}，退局清理={'是' if self.dev_stop_abandon else '否'}）"
+            ),
+            image=getattr(frame, "image", None),
+            **extra,
+        )
+        if self.dev_stop_abandon and frame.page == Page.BOARD:
+            stop_stage = self.dev_stop_stage
+            exit_frame, abandoned = self._restart_match(
+                frame,
+                can_exit=lambda f: f.page == Page.BOARD and f.stage == stop_stage,
+                recovered=lambda f: f.page == Page.CHOICE,
+                start_new=False,
+            )
+            if not abandoned and exit_frame.page == Page.CHOICE:
+                # ESC 发出瞬间若 1-3 自动滑入投资策略弹窗，不报错，交回主循环选完后再退局。
+                return exit_frame
+            self.devlog.emit(
+                "dev_stop_abandoned",
+                stage=stop_stage,
+                summary=f"退局结算完成={abandoned}，当前页面={exit_frame.page.value}（已为下一局就绪）",
+                image=getattr(exit_frame, "image", None),
+                abandoned=abandoned,
+                final_page=exit_frame.page.value,
+            )
+        raise CurrencyWarsDevStop(f"已抵达开发模式定点停机节点 {self.dev_stop_stage}")
+
     def _play_step(self, frame):
         page = frame.page
+        if (dev_next := self._maybe_dev_stop(frame)) is not None:
+            return dev_next
         if page != Page.TEA and page in ACTIVE_PAGES:
             self.tea_menu_fallback = None
         if page == Page.MODES:
@@ -5642,6 +6182,12 @@ class CurrencyWars:
         if page in (Page.NODE_RESULT, Page.MATCH_RESULT):
             return self._result_page(frame)
         if page == Page.CONFIRM_FIGHT:
+            self.devlog.emit(
+                "confirm_fight",
+                stage=frame.stage,
+                summary="弹出未满编出战确认框，自动点击确认",
+                image=getattr(frame, "image", None),
+            )
             return self._click_to(
                 frame, lambda f: ui.point(f.find("确认", area=(780, 605, 1280, 830))),
                 lambda f: f.page in PLAY_PAGES - {Page.BOARD, Page.CHOICE},
@@ -5840,6 +6386,23 @@ class CurrencyWars:
         self.mode_confirmed = False
         matches = 0
         claimed = False
+        self.devlog = devlog.CurrencyWarsDevLogger.from_config(cfg, logger=log)
+        self.dev_stop_stage = devlog.get_dev_stop_stage()
+        self.dev_stop_abandon = devlog.get_dev_stop_abandon()
+        self.devlog.emit(
+            "match_start",
+            summary=(
+                f"模式={mode} 策略={selected} 职级={cfg.currencywars_rank_difficulty} "
+                f"开局吃息={bool(cfg.get_value('currencywars_opening_interest_enable', False))} "
+                f"定点停机={self.dev_stop_stage or '无'}(退局={'是' if self.dev_stop_abandon else '否'})"
+            ),
+            mode=mode,
+            strategy=selected,
+            difficulty=cfg.currencywars_rank_difficulty,
+            opening_interest=bool(cfg.get_value("currencywars_opening_interest_enable", False)),
+            stop_stage=self.dev_stop_stage,
+            stop_abandon=self.dev_stop_abandon,
+        )
         from tasks.weekly.currency_wars_portraits import DEFAULT_PORTRAIT_CACHE_PATH, SHOP_PORTRAIT_CACHE
         loaded_portraits = SHOP_PORTRAIT_CACHE.load_file(DEFAULT_PORTRAIT_CACHE_PATH)
         if loaded_portraits:
@@ -5908,17 +6471,30 @@ class CurrencyWars:
                         self.screenshot,
                     )
                 return success
+        except CurrencyWarsDevStop as exc:
+            log.info(f"开发模式定点停机：{exc}")
+            self.devlog.emit("match_end", summary=str(exc), result="dev_stop", matches=matches)
+            return True
         except CurrencyWarsTerminalError as exc:
             log.warning(f"货币战争本次运行结束：{exc}")
+            self.devlog.emit("match_end", summary=str(exc), result="terminal_error", matches=matches)
             exc.screenshot = self._save_failure()
             raise
         except Exception as exc:
             log.warning(f"货币战争暂未完成：{exc}")
+            self.devlog.emit("match_end", summary=str(exc), result="error", matches=matches)
             self._save_failure()
             return False
         finally:
             if SHOP_PORTRAIT_CACHE.save_file(DEFAULT_PORTRAIT_CACHE_PATH):
                 log.debug(f"已更新货币战争 S2 商店角色肖像缓存：{len(SHOP_PORTRAIT_CACHE.confirmed_names)} 名")
+            self.devlog.emit(
+                "session_close",
+                summary=f"共尝试 {matches} 局，耗时 {time.monotonic() - started:.0f}s，结果={self.result}",
+                matches=matches,
+                elapsed_s=round(time.monotonic() - started, 1),
+                result=self.result,
+            )
             log.info(f"货币战争已尝试 {matches} 局，耗时 {time.monotonic() - started:.0f} 秒")
             self.deadline = None
             self.frame = None

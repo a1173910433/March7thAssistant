@@ -3,6 +3,8 @@
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from tasks.weekly.currency_wars_roster import S2_EMPLOYEE_COSTS
+
 DEFAULT_STRATEGY = "default"
 PROMOTION_CAP_DIFFICULTY = "promotion_cap"
 HIGH_ANAXA = "s2_anaxa_high"
@@ -1179,3 +1181,202 @@ def overflow_reserves(board: Board) -> tuple[Slot, ...]:
     return tuple(sorted(choices, key=lambda slot: (
         slot.unit.name not in deployed, slot_priority(board, slot.unit, "back"), slot.unit.stars, slot.index
     )))
+
+
+# --- 常规模式 1-1 / 1-2 极限吃息开局（不介入阵容策略、不买经验、除无前台防死锁外不 D 牌） ---
+
+OPENING_INTEREST_STAGES = frozenset(("1-1", "1-2"))
+OPENING_INTEREST_CAP = 5
+
+
+def opening_sell_price(slot: Slot) -> int | None:
+    """返回开局吃息阶段可安全售卖的 1 星卡卖价；不可售卖、带装备、高星或费用未知的卡返回 None。"""
+    unit = slot.unit
+    if (not slot.occupied or slot.blocked or unit is None
+            or unit.name in SPECIAL or unit.has_halo
+            or unit.stars != 1 or unit.equipment not in (None, 0)):
+        return None
+    if unit.cost is not None and 1 <= unit.cost <= 5:
+        return unit.cost
+    fixed = S2_EMPLOYEE_COSTS.get(unit.name)
+    if fixed and len(fixed) == 1:
+        return fixed[0]
+    return COSTS.get(unit.name)
+
+
+def opening_has_front(board: Board) -> bool:
+    """当前场上或备战席是否已有至少一张可用前台卡（含前后台通用）。"""
+    return any(
+        slot.occupied and not slot.blocked and slot.unit is not None and slot.unit.front
+        for slot in board.slots
+    )
+
+
+def opening_cheapest_front_offer(offers: tuple[Offer, ...]) -> Offer | None:
+    """从商店选出价格最低的可用前台卡（排除特殊卡；同价优先 1 星、靠左栏位）。"""
+    candidates = [
+        offer for offer in offers
+        if offer.front and offer.name not in SPECIAL and offer.cost > 0
+    ]
+    return min(candidates, key=lambda o: (o.cost, o.stars, o.column), default=None)
+
+
+def opening_emergency_sell(board: Board) -> Slot | None:
+    """无前台卡阶段为买前台卡或刷新凑钱/腾格时，优先卖出最便宜的可售备战/后台卡。"""
+    candidates = [
+        (price, slot) for slot in board.slots
+        if (price := opening_sell_price(slot)) is not None
+    ]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda item: (item[1].zone != "bench", item[1].unit.front, item[0], item[1].index),
+    )[1]
+
+
+def opening_interest_sales(board: Board, *, interest_cap: int = OPENING_INTEREST_CAP) -> tuple[Slot, ...]:
+    """Phase B：在确保至少保留 1 张前台卡的前提下，计算恰好达到更高一层利息线的最优最小卖出集合。
+
+    返回空元组表示无法（或无需）通过卖卡抬高利息档位。
+    """
+    if board.gold is None or not opening_has_front(board):
+        return ()
+    cur_tier = min(interest_cap, board.gold // 10)
+    if cur_tier >= interest_cap:
+        return ()
+
+    occupied = [slot for slot in board.slots if slot.occupied and not slot.blocked and slot.unit is not None]
+    sellable: list[tuple[Slot, int]] = []
+    fixed_front = False
+    fixed_output_front = False
+    for slot in occupied:
+        price = opening_sell_price(slot)
+        if price is None:
+            if slot.unit.front:
+                fixed_front = True
+                if slot.unit.is_output:
+                    fixed_output_front = True
+        else:
+            sellable.append((slot, price))
+
+    if not sellable:
+        return ()
+    max_possible = board.gold + sum(price for _, price in sellable)
+    if min(interest_cap, max_possible // 10) <= cur_tier:
+        return ()
+
+    # 1-1/1-2 手牌通常仅 2~6 张；极端情况下按非前台/高费优先截断到 12 张，保证子集搜索 <1ms。
+    if len(sellable) > 12:
+        sellable.sort(key=lambda item: (item[0].unit.front, -item[1], item[0].index))
+        sellable = sellable[:12]
+
+    n = len(sellable)
+    best_rank: tuple[int, int, int, int, int, int, int] | None = None
+    best_mask = 0
+
+    for mask in range(1, 1 << n):
+        sold_gold = 0
+        sold_count = 0
+        kept_front = fixed_front
+        kept_output_front = fixed_output_front
+        kept_field_count = 0
+        kept_output_count = 0
+        kept_gold = 0
+        for i in range(n):
+            slot, price = sellable[i]
+            if mask & (1 << i):
+                sold_gold += price
+                sold_count += 1
+            else:
+                kept_gold += price
+                if slot.zone != "bench":
+                    kept_field_count += 1
+                if slot.unit.is_output:
+                    kept_output_count += 1
+                if slot.unit.front:
+                    kept_front = True
+                    if slot.unit.is_output:
+                        kept_output_front = True
+        if not kept_front:
+            continue
+        new_tier = min(interest_cap, (board.gold + sold_gold) // 10)
+        if new_tier <= cur_tier:
+            continue
+        # 优先级：1. 利息档最高  2. 卖出的总金币最少（不多卖）  3. 保留输出前排  4. 留下更多棋子
+        #        5. 优先保留已上阵棋子（先卖备战席省去补拖）  6. 优先保留输出卡  7. 留下的棋子更便宜
+        rank = (
+            new_tier, -sold_gold, int(kept_output_front), n - sold_count,
+            kept_field_count, kept_output_count, -kept_gold,
+        )
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_mask = mask
+
+    if best_rank is None:
+        return ()
+    chosen = [sellable[i][0] for i in range(n) if best_mask & (1 << i)]
+    # 优先先卖备战席再卖场上，最后卖前台，避免中途短暂出现 0 前台状态。
+    chosen.sort(key=lambda s: (0 if s.zone == "bench" else 1 if s.zone == "back" else 2, s.index))
+    return tuple(chosen)
+
+
+def opening_deployment_moves(board: Board) -> tuple[Move, ...]:
+    """Phase C：开局卖卡结束后，无策略偏置地尽量将剩余棋子上阵，确保至少 1 张前台卡在前台就绪。"""
+    front_empty = [s for s in board.slots if s.zone == "front" and not s.occupied and not s.blocked]
+    back_empty = [s for s in board.slots if s.zone == "back" and not s.occupied and not s.blocked]
+    bench_units = [
+        s for s in board.slots
+        if s.zone == "bench" and s.occupied and not s.blocked and s.unit is not None
+        and s.unit.name not in SPECIAL
+    ]
+
+    # 1. 前台为空时，必须先确保至少 1 张前台卡落位到前台（优先选输出前台）。
+    if board.front_count == 0 and front_empty:
+        target = front_empty[0]
+        # 场上后台若有可上前台的通用卡，直接挪上去（不占新人口）。
+        rear_front = [
+            s for s in board.field
+            if s.zone == "back" and not s.blocked and s.unit is not None
+            and s.unit.front and s.unit.name not in SPECIAL
+        ]
+        bench_front = [s for s in bench_units if s.unit.front]
+        if bench_front and board.used < board.capacity:
+            pick = max(bench_front, key=lambda s: (s.unit.is_output, s.unit.stars or 1, s.unit.cost or 1))
+            return ((pick, target),)
+        if rear_front:
+            pick = max(rear_front, key=lambda s: (s.unit.is_output, s.unit.stars or 1, s.unit.cost or 1))
+            return ((pick, target),)
+        if bench_front and board.used >= board.capacity and board.empty_bench:
+            # 满编但全在后台：退下 1 张后台卡到备战空位，换上备战前台卡。
+            retire = next(
+                (s for s in board.field if s.zone == "back" and not s.blocked and s.unit and not s.unit.has_halo),
+                None,
+            )
+            if retire is not None:
+                pick = max(bench_front, key=lambda s: (s.unit.is_output, s.unit.stars or 1, s.unit.cost or 1))
+                return ((retire, board.empty_bench[0]), (pick, target))
+        return ()
+
+    # 2. 前台已有卡且未满编时，顺手把剩余备战卡全部摆上场帮助稳定清怪（同名已在场不重复上）。
+    if board.used >= board.capacity or not bench_units:
+        return ()
+    deployed_names = {s.unit.name for s in board.field if s.unit}
+    deployable = [s for s in bench_units if s.unit.name not in deployed_names]
+    if not deployable:
+        return ()
+    # 先上单位置卡（仅前台/仅后台），再上通用卡，避免占掉单位置卡的专属空位。
+    for slot in sorted(
+        deployable,
+        key=lambda s: (s.unit.front and s.unit.back, not s.unit.is_output, -(s.unit.stars or 1), s.index),
+    ):
+        if slot.unit.front and front_empty and (not slot.unit.back or not back_empty):
+            return ((slot, front_empty[0]),)
+        if slot.unit.back and back_empty and (not slot.unit.front or not front_empty):
+            return ((slot, back_empty[0]),)
+        if slot.unit.front and front_empty:
+            return ((slot, front_empty[0]),)
+        if slot.unit.back and back_empty:
+            return ((slot, back_empty[0]),)
+    return ()
+

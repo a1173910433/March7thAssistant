@@ -1183,7 +1183,7 @@ class Frame:
         return self.has("备战阶段", "等级提升", "获得经验", area=(580, 170, 1385, 558), contains=True)
 
     def employee_name(self, *, local=False) -> str | None:
-        role = self.find("前台", "后台", "前后台", area=DETAIL_ROLE)
+        role = self.find("前后台", "前台", "后台", area=DETAIL_ROLE, contains=True)
         if role:
             # 试用角色等详情布局会下移整行。姓名在同一面板站位标签的上方。
             y = role.point[1]
