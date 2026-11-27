@@ -12,6 +12,14 @@ from PIL import Image
 
 from module.logger import log
 from tasks.weekly.currency_wars_equipment import Equipment, ITEMS, RECIPES
+from tasks.weekly.currency_wars_portraits import SHOP_PORTRAIT_CACHE
+from tasks.weekly.currency_wars_roster import (
+    S2_EMPLOYEE_COSTS,
+    match_employee_name,
+    match_equipment_name,
+    resolve_employee_name,
+    resolve_equipment_name,
+)
 from tasks.weekly.currency_wars_strategy import Offer, Point, Slot
 
 Area = tuple[int, int, int, int]
@@ -67,7 +75,7 @@ SHOP_REFRESH_COST = (1594, 505, 1670, 558)
 DETAIL_NAME = (1480, 199, 1806, 251)
 # 角色名通常不少于两个字，单字名只有「刃」。开拓者显示玩家自定的名字，可能是任意单字。
 SINGLE_CHARACTER_NAMES = frozenset(("刃",))
-EMPLOYEE_NAME = r"(?:[\u3400-\u9fffA-Za-z&＆·.★☆]{2,18}|刃)(?:\d{1,3})?"
+EMPLOYEE_NAME = r"(?:[\u3400-\u9fffA-Za-z&＆·.★☆][\u3400-\u9fffA-Za-z0-9&＆·.★☆_]{1,17}|刃)(?:\d{1,3})?"
 DETAIL_ROLE = (1508, 251, 1660, 315)
 DETAIL_FUNCTION = (1740, 242, 1888, 340)
 BENCH_BOX = (375, 925, 1496, 981)
@@ -799,14 +807,24 @@ class Frame:
         slots = self.field_slots()
         return bool(slots and self.field_count_matches(slots))
 
+    def _shop_row_labels(self, x: int) -> tuple[Label, ...]:
+        """读取商店单栏名字行文字，并在卡片滑入动画导致上方羁绊名闯入时仅保留最底部的名字行。"""
+        labels = self.texts((x, SHOP_ROW[1], x + 242, SHOP_ROW[3]))
+        if len(labels) >= 2:
+            ys = [label.point[1] for label in labels]
+            if max(ys) - min(ys) > 16:
+                bottom_y = max(ys)
+                labels = tuple(label for label in labels if bottom_y - label.point[1] <= 16)
+        return tuple(sorted(labels, key=lambda label: label.point[0]))
+
     @cached_property
     def offers(self) -> tuple[Offer, ...]:
         offers = []
         # OCR 可能把价格和名字合在一个框中，也可能拆成两个框。
         for index in range(5):
             x = 367 + 269 * index
-            names = self.texts((x, SHOP_ROW[1], x + 242, SHOP_ROW[3]))
-            joined = "".join(label.text for label in sorted(names, key=lambda label: label.point[0]))
+            names = self._shop_row_labels(x)
+            joined = "".join(label.text for label in names)
             # 报价前的金币图标常被识别成问号，例如「飞霄?3」。
             joined = re.sub(r"[?？](?=[1-9]\d?$)", "", joined)
             # 二星商店卡的底栏仍显示原费阶颜色。只根据可见金币报价成交。
@@ -817,43 +835,91 @@ class Frame:
             if stars == 2 and not re.fullmatch(r"[1-9]\d?", raw_price or ""):
                 continue
             ceiling = 15 if stars == 2 else 5
-            parsed = re.fullmatch(fr"({EMPLOYEE_NAME})([1-5])", joined) if stars == 1 else (
-                re.fullmatch(fr"({EMPLOYEE_NAME}){raw_price}", joined) if raw_price else None
+            shop_name_pattern = fr"(?:{EMPLOYEE_NAME}|[\u3400-\u9fff])"
+            parsed = re.fullmatch(fr"({shop_name_pattern})([1-5])", joined) if stars == 1 else (
+                re.fullmatch(fr"({shop_name_pattern}){raw_price}", joined) if raw_price else None
             )
-            if stars == 2 and (parsed or re.fullmatch(EMPLOYEE_NAME, joined)):
+            name: str | None = None
+            cost: int | None = None
+            border_cost: int | None = None
+            if stars == 2 and (parsed or re.fullmatch(shop_name_pattern, joined)):
                 name = parsed[1] if parsed else joined
                 cost = int(raw_price)
             elif parsed:
                 name, raw_cost = parsed.groups()
                 cost = int(raw_cost)
-            elif stars == 1 and re.fullmatch(EMPLOYEE_NAME, joined):
+            elif stars == 1 and re.fullmatch(shop_name_pattern, joined):
                 name = joined
                 # 低费卡先读独立的底栏颜色。散落的金币图标会使局部 OCR 把 1 读成 4。
-                cost = self.offer_border_cost(x)
+                border_cost = self.offer_border_cost(x)
+                cost = border_cost
                 if cost is None:
                     cost = self.number((x + 208, 286, x + 240, 327), 5, local=True)
+            elif not self.shop_slot_empty(index):
+                # OCR 整框漏检或读出非法乱码时，保留价格信息走懒触发 OpenCV 肖像兜底。
+                if stars == 2:
+                    cost = int(raw_price)
+                else:
+                    border_cost = self.offer_border_cost(x)
+                    cost = border_cost
             else:
                 continue
-            # 报价前的金币图标还会读成 1、h、Y 等字符粘在名字末尾，例如「昔涟h」「千冶·刃1」，名字对不上就会漏买。
-            # 角色名没有以汉字加单个字母或数字结尾的（银狼LV.999 末尾的数字前面也是数字）。
-            name = re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", name)
-            if cost is not None and 1 <= cost <= ceiling:
-                # 卡面右上角上下两枚方块，实心表示能上前台、后台，空心表示不能。只取方块内部，
-                # 避开空心方块的边框和下方的「试用」角标。
-                front_square = self.crop((x + 212, 79, x + 220, 87))
-                is_front = bool((front_square.min(axis=2) > 205).sum() >= 48)
-                back_square = self.crop((x + 212, 97, x + 220, 105))
-                is_back = bool((back_square.min(axis=2) > 205).sum() >= 48)
-                offers.append(Offer(name, cost, (x + 106, 194), index, is_front,
-                                    is_back if is_front or is_back else None, stars))
+
+            if name is not None:
+                # 报价前的金币图标还会读成 1、h、Y 等字符粘在名字末尾，例如「昔涟h」「千冶·刃1」，名字对不上就会漏买。
+                # 角色名没有以汉字加单个字母或数字结尾的（银狼LV.999 末尾的数字前面也是数字）。
+                name = re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", name)
+                if stars == 1 and cost is None:
+                    # 若底栏颜色和局部数字均未读出，但名称唯一命中固定费阶的 S2 角色，则以官方固定费用兜底。
+                    inferred = match_employee_name(name)
+                    if inferred.name and len(S2_EMPLOYEE_COSTS.get(inferred.name, ())) == 1:
+                        cost = S2_EMPLOYEE_COSTS[inferred.name][0]
+
+            if cost is None or not (1 <= cost <= ceiling):
+                continue
+
+            base_cost = cost // 3 if stars == 2 and cost % 3 == 0 else cost
+            matched = match_employee_name(name, cost=base_cost) if name is not None else None
+            resolved_name = matched.name if matched else None
+
+            if resolved_name is None or (matched and matched.status == "passthrough"):
+                # 懒触发 OpenCV 肖像兜底：仅在 OCR 漏检、乱码或未知非闭集名时执行（<1ms）。
+                if not self.shop_slot_empty(index):
+                    cv_hit = SHOP_PORTRAIT_CACHE.match(self.shop_card_image(index), cost=base_cost)
+                    if cv_hit is not None:
+                        cv_name, cv_score = cv_hit
+                        log.debug(f"商店角色名肖像兜底: {name or joined or '<空>'} -> {cv_name} (score={cv_score:.3f}, cost={cost})")
+                        resolved_name = cv_name
+            elif matched and matched.status not in ("exact", "passthrough"):
+                log.debug(f"商店角色名纠偏: {name} -> {resolved_name} ({matched.status}, cost={cost})")
+            elif matched and matched.status == "exact" and stars == 1 and resolved_name in S2_EMPLOYEE_COSTS:
+                # 仅在 1 星精确命中且 HSV 底栏颜色与价格一致的稳定帧沉淀肖像模板（2 次一致确认防动画污染）。
+                if border_cost is None:
+                    border_cost = self.offer_border_cost(x)
+                if border_cost == cost:
+                    SHOP_PORTRAIT_CACHE.observe(resolved_name, self.shop_card_image(index))
+
+            if resolved_name is None:
+                continue
+            name = resolved_name
+            # 卡面右上角上下两枚方块，实心表示能上前台、后台，空心表示不能。只取方块内部，
+            # 避开空心方块的边框和下方的「试用」角标。
+            front_square = self.crop((x + 212, 79, x + 220, 87))
+            is_front = bool((front_square.min(axis=2) > 205).sum() >= 48)
+            back_square = self.crop((x + 212, 97, x + 220, 105))
+            is_back = bool((back_square.min(axis=2) > 205).sum() >= 48)
+            offers.append(Offer(name, cost, (x + 106, 194), index, is_front,
+                                is_back if is_front or is_back else None, stars))
         return tuple(offers)
 
     def shop_column_name(self, column: int) -> str:
         """商店一栏底部名字条上的文字，去掉末尾的报价。"""
         x = 367 + 269 * column
-        names = self.texts((x, SHOP_ROW[1], x + 242, SHOP_ROW[3]))
-        joined = "".join(label.text for label in sorted(names, key=lambda label: label.point[0]))
-        return re.sub(r"[?？]?[1-9]\d?$", "", joined)
+        names = self._shop_row_labels(x)
+        joined = "".join(label.text for label in names)
+        raw = re.sub(r"[?？]?[1-9]\d?$", "", joined)
+        raw = re.sub(r"(?<=[\u3400-\u9fff])[0-9A-Za-z]$", "", raw)
+        return resolve_employee_name(raw) or raw
 
     def shop_card_image(self, column: int) -> np.ndarray:
         x = 367 + 269 * column
@@ -1073,12 +1139,23 @@ class Frame:
 
 
     def offer_border_cost(self, x: int) -> int | None:
-        # 商店的底栏与角色费用档位使用同色。只在明确命中一个原色时补足漏识别的数字。
+        # 商店的底栏颜色与 1~5 费档位一一对应；相比 RGB，HSV 色相+饱和度对云游戏亮度/伽马偏移更稳健。
         color = np.median(self.crop((x + 152, 293, x + 169, 316)).reshape(-1, 3), axis=0)
-        palette = np.array(((128, 131, 146), (52, 139, 119), (90, 107, 220)))
-        distance = np.abs(palette - color).sum(axis=1)
-        hits = np.flatnonzero(distance < 39)
-        return int(hits[0]) + 1 if len(hits) == 1 else None
+        hsv = cv2.cvtColor(np.uint8([[np.clip(np.round(color), 0, 255)]]), cv2.COLOR_RGB2HSV)[0, 0]
+        h, s, v = int(hsv[0]), int(hsv[1]), int(hsv[2])
+        if v < 90 or v > 245:
+            return None
+        if s <= 45 and 110 <= v <= 185:
+            return 1
+        if s >= 60 and 12 <= h <= 34:
+            return 5
+        if s >= 55 and 70 <= h <= 98:
+            return 2
+        if s >= 65 and 108 <= h <= 121:
+            return 3
+        if s >= 65 and 123 <= h <= 148:
+            return 4
+        return None
 
     def shop_changed(self, before, column: int) -> bool:
         a = self.shop_card_image(column).astype(np.int16)
@@ -1114,21 +1191,27 @@ class Frame:
         else:
             area = (1480, 228, 1806, 278) if self.halo_preview() else DETAIL_NAME
 
-        def valid(text):
-            return re.fullmatch(EMPLOYEE_NAME, text or "") and text not in (
-                "备战阶段", "试用", "试用角色", "装备追踪中", "角色详情", "前台", "后台", "前后台",
-            )
-
-        names = {label.text for label in self.texts(area) if valid(label.text)}
-        if len(names) == 1:
-            name = next(iter(names))
-        elif local and not names:
-            name = self.read_local(area)
-            if not valid(name):
-                return None
-        else:
+        def resolve_candidate(text):
+            matched = match_employee_name(text)
+            if matched.name is not None:
+                if matched.status not in ("exact", "passthrough"):
+                    log.debug(f"角色详情名纠偏: {text} -> {matched.name} ({matched.status})")
+                return matched.name
             return None
-        return "千冶·刃" if name == "干冶·刃" else name
+
+        labels = sorted(self.texts(area), key=lambda label: label.point[0])
+        resolved = {name for label in labels if (name := resolve_candidate(label.text))}
+        if len(resolved) == 1:
+            return next(iter(resolved))
+        # 处理单行角色名被 OCR 拆成多个碎片的情况（如 ['白', '露']、['白', '日露']）
+        if len(labels) >= 2:
+            joined = "".join(label.text for label in labels)
+            if joined_name := resolve_candidate(joined):
+                return joined_name
+        if local and not resolved:
+            local_text = self.read_local(area)
+            return resolve_candidate(local_text)
+        return None
 
     def employee_output(self, *, allow_dual=False) -> bool:
         if allow_dual:
@@ -1481,9 +1564,18 @@ class Frame:
         return int(value[-1]) if value else None
 
     def item_cards(self) -> tuple[Label, ...]:
-        return tuple(label for label in self.texts(ITEM_CARD_NAMES)
-                     if re.fullmatch(r"[\u3400-\u9fff·]{3,16}", label.text) and self.has(
-                         "查看详情", area=(label.point[0] - 95, 354, label.point[0] + 95, 410)))
+        cards = []
+        for label in self.texts(ITEM_CARD_NAMES):
+            if not re.fullmatch(r"[\u3400-\u9fff·A-Za-z0-9.+]{3,16}", label.text):
+                continue
+            if not self.has("查看详情", area=(label.point[0] - 95, 354, label.point[0] + 95, 410)):
+                continue
+            matched = match_equipment_name(label.text)
+            resolved = matched.name or label.text
+            if matched.name and matched.status not in ("exact", "passthrough"):
+                log.debug(f"装备/星徽名纠偏: {label.text} -> {matched.name} ({matched.status})")
+            cards.append(Label(resolved, label.point, label.confidence))
+        return tuple(cards)
 
     @cached_property
     def employee_event_details(self) -> tuple[Label, ...]:
@@ -1491,8 +1583,14 @@ class Frame:
 
     @cached_property
     def employee_event_candidates(self) -> tuple[Label, ...]:
-        return tuple(label for label in self.texts((440, 325, 1650, 390))
-                     if re.fullmatch(EMPLOYEE_NAME, label.text) and label.text not in ("详情", "查看详情"))
+        candidates = []
+        for label in self.texts((440, 325, 1650, 390)):
+            if label.text in ("详情", "查看详情"):
+                continue
+            resolved = resolve_employee_name(label.text)
+            if resolved:
+                candidates.append(Label(resolved, label.point, label.confidence))
+        return tuple(candidates)
 
     @cached_property
     def svarog_modification(self) -> bool:
@@ -1726,10 +1824,11 @@ class Frame:
     def supply_cards(self, centers=None) -> tuple[tuple[Label, str, bool], ...]:
         cards = []
         for x in centers or self.supply_layout or SUPPLY_CENTERS:
-            names = [label.text for label in self.texts((x - 129, 545, x + 129, 586))
-                     if re.fullmatch(EMPLOYEE_NAME, label.text)]
-            equipment = [label.text for label in self.texts((x - 137, 674, x + 137, 724))
-                         if re.fullmatch(EMPLOYEE_NAME, label.text)]
+            names = [resolved for label in self.texts((x - 129, 545, x + 129, 586))
+                     if (resolved := resolve_employee_name(label.text))]
+            equipment = [resolve_equipment_name(label.text) or label.text
+                         for label in self.texts((x - 137, 674, x + 137, 724))
+                         if re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9&＆·.+★☆]{2,18}", label.text)]
             if len(names) != 1 or len(equipment) > 1:
                 continue
             role = self.crop((x + 94, 304, x + 117, 326))

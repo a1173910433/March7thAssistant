@@ -5840,6 +5840,10 @@ class CurrencyWars:
         self.mode_confirmed = False
         matches = 0
         claimed = False
+        from tasks.weekly.currency_wars_portraits import DEFAULT_PORTRAIT_CACHE_PATH, SHOP_PORTRAIT_CACHE
+        loaded_portraits = SHOP_PORTRAIT_CACHE.load_file(DEFAULT_PORTRAIT_CACHE_PATH)
+        if loaded_portraits:
+            log.debug(f"已加载货币战争 S2 商店角色肖像缓存：{loaded_portraits} 名")
         try:
             with screenshot_retry_timeout(CAPTURE_SECONDS):
                 frame = self._observe()
@@ -5913,6 +5917,8 @@ class CurrencyWars:
             self._save_failure()
             return False
         finally:
+            if SHOP_PORTRAIT_CACHE.save_file(DEFAULT_PORTRAIT_CACHE_PATH):
+                log.debug(f"已更新货币战争 S2 商店角色肖像缓存：{len(SHOP_PORTRAIT_CACHE.confirmed_names)} 名")
             log.info(f"货币战争已尝试 {matches} 局，耗时 {time.monotonic() - started:.0f} 秒")
             self.deadline = None
             self.frame = None

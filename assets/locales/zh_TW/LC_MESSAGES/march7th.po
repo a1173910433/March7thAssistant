@@ -923,6 +923,18 @@ msgstr "OpenVINO（CPU）"
 msgid "ONNXRuntime（CPU）"
 msgstr "ONNXRuntime（CPU）"
 
+#: app/setting_interface.py:2521
+msgid "Apple Vision（macOS）"
+msgstr "Apple Vision（macOS）"
+
+#: app/setting_interface.py:2522
+msgid "MNN（CPU）"
+msgstr "MNN（CPU）"
+
+#: app/setting_interface.py:2523
+msgid "MNN（Metal GPU）"
+msgstr "MNN（Metal GPU）"
+
 #: app/setting_interface.py:2467
 msgid "启用自动修改分辨率并关闭自动 HDR"
 msgstr "啟用自動修改解析度並關閉自動 HDR"

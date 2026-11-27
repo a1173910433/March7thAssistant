@@ -2518,6 +2518,9 @@ class SettingInterface(ScrollArea):
                 tr('CPU'): 'cpu',
                 tr('OpenVINO（CPU）'): 'openvino_cpu',
                 tr('ONNXRuntime（CPU）'): 'onnx_cpu',
+                tr('Apple Vision（macOS）'): 'macos_vision',
+                tr('MNN（CPU）'): 'mnn_cpu',
+                tr('MNN（Metal GPU）'): 'mnn_metal',
             }
         )
         self.autoSetResolutionEnableCard = SwitchSettingCard1(

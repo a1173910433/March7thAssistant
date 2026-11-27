@@ -1,3 +1,5 @@
+from contextlib import contextmanager, nullcontext
+import ctypes
 import os
 import io
 import sys
@@ -36,6 +38,9 @@ OCR_MODE_ONNX_DML = "onnx_dml"
 OCR_MODE_CPU = "cpu"
 OCR_MODE_OPENVINO_CPU = "openvino_cpu"
 OCR_MODE_ONNX_CPU = "onnx_cpu"
+OCR_MODE_MACOS_VISION = "macos_vision"
+OCR_MODE_MNN_CPU = "mnn_cpu"
+OCR_MODE_MNN_METAL = "mnn_metal"
 
 OCR_MODE_CHOICES = {
     OCR_MODE_AUTO,
@@ -44,6 +49,9 @@ OCR_MODE_CHOICES = {
     OCR_MODE_CPU,
     OCR_MODE_OPENVINO_CPU,
     OCR_MODE_ONNX_CPU,
+    OCR_MODE_MACOS_VISION,
+    OCR_MODE_MNN_CPU,
+    OCR_MODE_MNN_METAL,
 }
 
 
@@ -59,6 +67,12 @@ class OCR:
         self._resolved_mode = OCR_MODE_AUTO  # 实际生效的 OCR 模式（可能因环境回退）
         self._using_openvino = False  # 当前是否使用 OpenVINO 引擎
         self._openvino_fallback = False  # 是否已从 OpenVINO 降级到 ONNXRuntime
+        self._using_macos_vision = False  # 当前是否使用 macOS Apple Vision 引擎
+        self._macos_vision_fallback = False  # 是否已从 Apple Vision 降级到 CPU 模式
+        self._using_mnn = False  # 当前是否使用 MNN 推理引擎
+        self._mnn_fallback = False  # 是否已从 MNN 降级到 ONNXRuntime(CPU) 模式
+        self._shadow_comparator = None  # 影子比对器（可选，主流程仍走原 OCR）
+        self._shadow_init_attempted = False
         self._cfg = None  # 配置对象引用，延迟获取避免循环导入
         self.ocr_time = 0.0
         self.ocr_count = 0
@@ -197,6 +211,154 @@ class OCR:
 
         OrtInferSession._init_sess_opts = staticmethod(init_session_options)
         OrtInferSession._march7th_kleidiai_disabled = True
+
+    @staticmethod
+    def _macos_autorelease_pool():
+        """在 macOS 上提供 Objective-C autorelease pool，防止 Metal/Vision 等原生对象泄漏。"""
+        if sys.platform != "darwin":
+            return nullcontext()
+        try:
+            import objc
+            return objc.autorelease_pool()
+        except Exception:
+            pass
+
+        @contextmanager
+        def _ctypes_pool():
+            libobjc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            push = libobjc.objc_autoreleasePoolPush
+            push.restype = ctypes.c_void_p
+            pop = libobjc.objc_autoreleasePoolPop
+            pop.argtypes = [ctypes.c_void_p]
+            token = push()
+            try:
+                yield
+            finally:
+                pop(token)
+
+        return _ctypes_pool()
+
+    @staticmethod
+    def _configure_mnn_for_rapidocr(*, use_metal: bool = False, num_threads: int = 4):
+        """为 RapidOCR 3.8.1 的 MNNInferSession 注入线程数或 Metal GPU 会话配置。"""
+        from rapidocr.inference_engine.mnn import main as mnn_main
+
+        session_cls = mnn_main.MNNInferSession
+        if use_metal:
+            target_cfg = {"backend": "METAL", "precision": "normal"}
+        else:
+            cpu_count = os.cpu_count() or 4
+            threads = max(1, min(int(num_threads), cpu_count))
+            target_cfg = {"backend": "CPU", "numThread": threads}
+
+        session_cls._march7th_mnn_session_cfg = target_cfg
+
+        if getattr(session_cls, "_march7th_mnn_patched", False):
+            return
+
+        original_init = session_cls.__init__
+        from collections import OrderedDict as _OrderedDict
+
+        _METAL_DET_POOL_MAX = 4
+
+        def patched_init(session_self, cfg):
+            with OCR._macos_autorelease_pool():
+                original_init(session_self, cfg)
+                custom_cfg = getattr(session_cls, "_march7th_mnn_session_cfg", None)
+                session_self._march7th_cfg = dict(custom_cfg) if custom_cfg else None
+                session_self._march7th_is_metal = bool(custom_cfg and custom_cfg.get("backend") == "METAL")
+                session_self._march7th_det_pool = _OrderedDict()
+                session_self._march7th_unused_initial = True
+                session_self._march7th_last_shape = None
+                if not custom_cfg:
+                    return
+                old_session = getattr(session_self, "session", None)
+                new_session = session_self.interpreter.createSession(dict(custom_cfg))
+                session_self.session = new_session
+                session_self.input_tensor = session_self.interpreter.getSessionInput(new_session)
+                if old_session is not None and hasattr(session_self.interpreter, "releaseSession"):
+                    try:
+                        session_self.interpreter.releaseSession(old_session)
+                    except Exception:
+                        pass
+
+        session_cls.__init__ = patched_init
+
+        # RapidOCR 3.8.1 的 MNNInferSession.__call__ 使用 out_tensor.getData()，
+        # 会把数百万个 float 装箱成 Python tuple 再转回 ndarray（单帧白耗 ~600ms）；
+        # RapidOCR 3.10+ 已改为 getNumpyData() 零装箱拷贝，这里对旧版做兼容加速。
+        # 同时在 macOS 上：
+        # 1) 用 autorelease pool 排空 Metal 命令缓冲区与临时 MTLBuffer，避免每帧 ~11MB 泄漏；
+        # 2) MNN 3.6.2 Metal 后端在 DET 会话反复跨尺寸 resizeSession（如 1088x1920 <-> 736x1120）
+        #    后会永久损坏检测输出，因此为 Metal DET 按输入尺寸维护独立会话池（最多 4 个尺寸，
+        #    单会话仅 resize 一次、永不反复改尺寸），并在同尺寸连续推理时跳过冗余 resizeSession。
+        import MNN as _mnn_mod
+        import numpy as _np_mod
+
+        def fast_call(session_self, img):
+            try:
+                with OCR._macos_autorelease_pool():
+                    shape = tuple(img.shape)
+                    is_metal_det = (
+                        getattr(session_self, "_march7th_is_metal", False)
+                        and len(shape) == 4
+                        and shape[2] > 64
+                    )
+                    if is_metal_det:
+                        pool = session_self._march7th_det_pool
+                        if shape in pool:
+                            pool.move_to_end(shape)
+                            sess, inp = pool[shape]
+                        else:
+                            if len(pool) >= _METAL_DET_POOL_MAX:
+                                _, (evict_sess, _) = pool.popitem(last=False)
+                                if hasattr(session_self.interpreter, "releaseSession"):
+                                    try:
+                                        session_self.interpreter.releaseSession(evict_sess)
+                                    except Exception:
+                                        pass
+                            if getattr(session_self, "_march7th_unused_initial", False):
+                                sess, inp = session_self.session, session_self.input_tensor
+                                session_self._march7th_unused_initial = False
+                            else:
+                                sess = session_self.interpreter.createSession(dict(session_self._march7th_cfg))
+                                inp = session_self.interpreter.getSessionInput(sess)
+                            session_self.interpreter.resizeTensor(inp, shape)
+                            session_self.interpreter.resizeSession(sess)
+                            pool[shape] = (sess, inp)
+                    else:
+                        sess, inp = session_self.session, session_self.input_tensor
+                        if getattr(session_self, "_march7th_last_shape", None) != shape:
+                            session_self.interpreter.resizeTensor(inp, shape)
+                            session_self.interpreter.resizeSession(sess)
+                            session_self._march7th_last_shape = shape
+
+                    tmp = _mnn_mod.Tensor(
+                        shape,
+                        _mnn_mod.Halide_Type_Float,
+                        img,
+                        _mnn_mod.Tensor_DimensionType_Caffe,
+                    )
+                    inp.copyFromHostTensor(tmp)
+                    session_self.interpreter.runSession(sess)
+
+                    output = session_self.interpreter.getSessionOutput(sess)
+                    out_shape = output.getShape()
+                    out_tensor = _mnn_mod.Tensor(
+                        out_shape,
+                        _mnn_mod.Halide_Type_Float,
+                        _mnn_mod.Tensor_DimensionType_Caffe,
+                    )
+                    output.copyToHostTensor(out_tensor)
+                    if hasattr(out_tensor, "getNumpyData"):
+                        return _np_mod.array(out_tensor.getNumpyData(), copy=True).reshape(out_shape)
+                    return _np_mod.array(out_tensor.getData()).reshape(out_shape)
+            except Exception as exc:
+                import traceback
+                raise mnn_main.MNNError(f"MNN inference failed: {traceback.format_exc()}") from exc
+
+        session_cls.__call__ = fast_call
+        session_cls._march7th_mnn_patched = True
 
     def _get_config(self):
         """延迟获取配置对象，避免循环导入"""
@@ -568,6 +730,8 @@ class OCR:
         windows_supported = self._check_windows_version()
         has_onnxruntime = importlib.util.find_spec("onnxruntime") is not None
         has_openvino = importlib.util.find_spec("openvino") is not None
+        mnn_engine_type = getattr(EngineType, "MNN", None)
+        has_mnn = (mnn_engine_type is not None) and (importlib.util.find_spec("MNN") is not None)
         openvino_fallback_supported = False
         openvino_unsupported_reason = ""
         openvino_warning_emitted = False
@@ -586,9 +750,11 @@ class OCR:
                 openvino_warning_emitted = True
             return EngineType.ONNXRUNTIME
 
-        def resolve_mode_for_engine(engine_type, use_dml_flag=False):
+        def resolve_mode_for_engine(engine_type, use_dml_flag=False, mnn_metal_flag=False):
             if use_dml_flag:
                 return OCR_MODE_ONNX_DML
+            if mnn_engine_type is not None and engine_type == mnn_engine_type:
+                return OCR_MODE_MNN_METAL if mnn_metal_flag else OCR_MODE_MNN_CPU
             if engine_type == EngineType.OPENVINO:
                 return OCR_MODE_OPENVINO_CPU
             return OCR_MODE_ONNX_CPU
@@ -601,6 +767,7 @@ class OCR:
 
         prefer_engine = EngineType.ONNXRUNTIME
         use_dml = False
+        use_mnn_metal = False
 
         if effective_mode == OCR_MODE_AUTO:
             if windows_supported and has_onnxruntime:
@@ -630,6 +797,22 @@ class OCR:
                 effective_mode = OCR_MODE_ONNX_CPU
         elif effective_mode == OCR_MODE_ONNX_CPU:
             prefer_engine = EngineType.ONNXRUNTIME
+        elif effective_mode in (OCR_MODE_MNN_CPU, OCR_MODE_MNN_METAL):
+            if has_mnn:
+                prefer_engine = mnn_engine_type
+                if effective_mode == OCR_MODE_MNN_METAL:
+                    if sys.platform == "darwin":
+                        use_mnn_metal = True
+                    else:
+                        self.logger.warning("MNN（Metal GPU）仅支持 macOS，已回退到 MNN（CPU）")
+                        use_mnn_metal = False
+            else:
+                self.logger.warning("未检测到 MNN，已回退到 ONNXRuntime(CPU)")
+                prefer_engine = EngineType.ONNXRUNTIME
+                effective_mode = OCR_MODE_ONNX_CPU
+        elif effective_mode == OCR_MODE_MACOS_VISION:
+            self.logger.warning("当前环境不支持 Apple Vision（macOS）OCR，已回退到 CPU 模式")
+            prefer_engine = choose_cpu_fallback_engine()
         else:
             self.logger.warning(f"未知 OCR 模式 {effective_mode}，已回退为自动模式")
             effective_mode = OCR_MODE_AUTO
@@ -639,7 +822,11 @@ class OCR:
             else:
                 prefer_engine = choose_cpu_fallback_engine()
 
-        return prefer_engine, use_dml, resolve_mode_for_engine(prefer_engine, use_dml_flag=use_dml)
+        return prefer_engine, use_dml, resolve_mode_for_engine(
+            prefer_engine,
+            use_dml_flag=use_dml,
+            mnn_metal_flag=use_mnn_metal,
+        )
 
     def instance_ocr(self, log_level: str = "error", force_cpu: bool = False, force_onnx: bool = False,
                      *, runtime_params=None):
@@ -648,11 +835,38 @@ class OCR:
             try:
                 self.logger.debug("开始初始化OCR...")
                 start_time = time.monotonic()
-                from rapidocr import EngineType, LangDet, ModelType, OCRVersion, RapidOCR
                 self._selected_mode = self._get_selected_mode()
                 self._load_thresholds()
+                self._using_macos_vision = False
+                self._using_mnn = False
+
+                selected_mode_for_rapidocr = self._selected_mode
+                if self._selected_mode == OCR_MODE_MACOS_VISION and not force_cpu and not force_onnx:
+                    from module.ocr.macos_vision import MacOSVisionEngine, is_macos_vision_available
+
+                    if is_macos_vision_available():
+                        try:
+                            self.ocr = MacOSVisionEngine()
+                            self._resolved_mode = OCR_MODE_MACOS_VISION
+                            self._use_dml = False
+                            self._using_openvino = False
+                            self._using_macos_vision = True
+                            self.logger.info("已启用 Apple Vision（macOS）OCR 引擎")
+                            elapsed_time = time.monotonic() - start_time
+                            self.logger.debug(f"OCR初始化耗时: {elapsed_time:.2f} 秒")
+                            atexit.register(self.exit_ocr)
+                            return
+                        except Exception as vision_error:
+                            self.logger.warning(f"初始化 Apple Vision（macOS）OCR 失败: {vision_error}，已回退到 CPU 模式")
+                            self._macos_vision_fallback = True
+                            selected_mode_for_rapidocr = OCR_MODE_CPU
+                    else:
+                        self.logger.warning("当前环境不支持 Apple Vision（macOS）OCR，已回退到 CPU 模式")
+                        selected_mode_for_rapidocr = OCR_MODE_CPU
+
+                from rapidocr import EngineType, LangDet, ModelType, OCRVersion, RapidOCR
                 prefer_engine, use_dml, resolved_mode = self._resolve_engine(
-                    self._selected_mode,
+                    selected_mode_for_rapidocr,
                     force_cpu=force_cpu,
                     force_onnx=force_onnx,
                 )
@@ -670,9 +884,13 @@ class OCR:
                 self.logger.debug(f"DML 支持：{'启用' if use_dml else '禁用'}")
 
                 self._using_openvino = (prefer_engine == EngineType.OPENVINO)
+                mnn_engine_type = getattr(EngineType, "MNN", None)
+                self._using_mnn = (mnn_engine_type is not None and prefer_engine == mnn_engine_type)
                 if self._using_openvino:
                     self._disable_openvino_telemetry()
                     self._disable_openvino_runtime_cache()
+                if self._using_mnn:
+                    self._configure_mnn_for_rapidocr(use_metal=(resolved_mode == OCR_MODE_MNN_METAL))
 
                 params = {
                     # "Global.use_det": False,
@@ -705,7 +923,12 @@ class OCR:
 
                 # Apple Silicon 上连续检测变化的游戏画面时，ORT 1.26 的
                 # KleidiAI 路径会持续占用内存。混合 OpenVINO 模式也用 ORT 做检测。
-                if sys.platform == "darwin" and machine == "arm64":
+                uses_onnx = EngineType.ONNXRUNTIME in (
+                    params["Det.engine_type"],
+                    params["Cls.engine_type"],
+                    params["Rec.engine_type"],
+                )
+                if sys.platform == "darwin" and machine == "arm64" and uses_onnx:
                     self._disable_kleidiai_for_rapidocr()
 
                 try:
@@ -714,14 +937,47 @@ class OCR:
                     if prefer_engine == EngineType.OPENVINO:
                         self.logger.debug(f"使用引擎 OpenVINO 初始化 OCR 失败: {e_engine}")
                         prefer_engine = EngineType.ONNXRUNTIME
+                        self._using_openvino = False
                         self._resolved_mode = OCR_MODE_ONNX_CPU
                         self.logger.debug(f"尝试回退到 ONNXRuntime 并重新初始化 OCR")
                         params["Det.engine_type"] = prefer_engine
                         params["Cls.engine_type"] = prefer_engine
                         params["Rec.engine_type"] = prefer_engine
+                        if sys.platform == "darwin" and machine == "arm64":
+                            self._disable_kleidiai_for_rapidocr()
                         self.ocr = RapidOCR(params=params)
+                    elif self._using_mnn:
+                        mnn_init_ok = False
+                        if self._resolved_mode == OCR_MODE_MNN_METAL:
+                            self.logger.warning(f"使用 MNN（Metal GPU）初始化 OCR 失败: {e_engine}，尝试回退到 MNN（CPU）")
+                            try:
+                                self._configure_mnn_for_rapidocr(use_metal=False)
+                                self._resolved_mode = OCR_MODE_MNN_CPU
+                                self.ocr = RapidOCR(params=params)
+                                mnn_init_ok = True
+                            except Exception as e_mnn_cpu:
+                                e_engine = e_mnn_cpu
+                        if not mnn_init_ok:
+                            self.logger.warning(f"使用引擎 MNN 初始化 OCR 失败: {e_engine}，尝试回退到 ONNXRuntime(CPU)")
+                            prefer_engine = EngineType.ONNXRUNTIME
+                            self._using_mnn = False
+                            self._mnn_fallback = True
+                            self._resolved_mode = OCR_MODE_ONNX_CPU
+                            params["Det.engine_type"] = prefer_engine
+                            params["Cls.engine_type"] = prefer_engine
+                            params["Rec.engine_type"] = prefer_engine
+                            if sys.platform == "darwin" and machine == "arm64":
+                                self._disable_kleidiai_for_rapidocr()
+                            self.ocr = RapidOCR(params=params)
                     else:
                         raise
+
+                if self._using_mnn:
+                    self.logger.info(
+                        "已启用 MNN（Metal GPU）OCR 引擎"
+                        if self._resolved_mode == OCR_MODE_MNN_METAL
+                        else "已启用 MNN（CPU）OCR 引擎"
+                    )
 
                 self.logger.debug("初始化OCR完成")
                 elapsed_time = time.monotonic() - start_time
@@ -763,6 +1019,9 @@ class OCR:
     def exit_ocr(self):
         """退出OCR实例，清理资源"""
         self._slow_count = 0  # 连续慢速计数以单次实例生命周期为界，重建后重新累计
+        self._using_macos_vision = False
+        self._using_mnn = False
+        self._close_shadow()
         if self.ocr is not None:
             try:
                 self.ocr = None
@@ -777,6 +1036,157 @@ class OCR:
                 self.ocr_time = 0.0
                 self.ocr_count = 0
 
+    def _is_shadow_vision_enabled(self) -> bool:
+        """判断是否开启 Apple Vision 影子比对（默认关闭，支持配置或环境变量开启）。"""
+        env_val = os.environ.get("MARCH7TH_OCR_SHADOW_VISION")
+        if env_val is not None:
+            return env_val.strip().lower() in ("1", "true", "yes", "on")
+        cfg = self._get_config()
+        if cfg is not None:
+            try:
+                return bool(cfg.get_value("ocr_shadow_vision_enable", False))
+            except Exception:
+                return False
+        return False
+
+    def _is_shadow_save_images_enabled(self) -> bool:
+        """判断是否留存影子比对出现差异的截图（开发排查用，默认关闭）。"""
+        env_val = os.environ.get("MARCH7TH_OCR_SHADOW_SAVE_IMAGES")
+        if env_val is not None:
+            return env_val.strip().lower() in ("1", "true", "yes", "on")
+        cfg = self._get_config()
+        if cfg is not None:
+            try:
+                return bool(cfg.get_value("ocr_shadow_vision_save_images", False))
+            except Exception:
+                return False
+        return False
+
+    def _get_shadow_max_images(self) -> int:
+        """获取单次运行最多留存的差异截图数量（0 表示不限）。"""
+        env_val = os.environ.get("MARCH7TH_OCR_SHADOW_MAX_IMAGES")
+        raw = env_val
+        if raw is None:
+            cfg = self._get_config()
+            if cfg is not None:
+                try:
+                    raw = cfg.get_value("ocr_shadow_vision_max_images", 500)
+                except Exception:
+                    raw = 500
+        try:
+            val = int(raw) if raw is not None else 500
+            return max(0, val)
+        except Exception:
+            return 500
+
+    def _get_shadow_engine_mode(self) -> str:
+        """获取影子比对引擎类型：vision（Apple Vision，默认）或 onnx_cpu（旧版 ONNXRuntime CPU）。"""
+        env_val = os.environ.get("MARCH7TH_OCR_SHADOW_ENGINE")
+        raw = env_val
+        if raw is None:
+            cfg = self._get_config()
+            if cfg is not None:
+                try:
+                    raw = cfg.get_value("ocr_shadow_engine", "vision")
+                except Exception:
+                    raw = "vision"
+        val = str(raw or "vision").strip().lower()
+        return val if val in ("vision", "onnx_cpu") else "vision"
+
+    def _ensure_shadow_comparator(self):
+        """按需初始化影子比对器；主引擎与影子引擎相同时跳过。"""
+        if getattr(self, "_shadow_comparator", None) is not None:
+            return self._shadow_comparator
+        if getattr(self, "_shadow_init_attempted", False):
+            return None
+        if not self._is_shadow_vision_enabled():
+            return None
+
+        shadow_mode = self._get_shadow_engine_mode()
+        if shadow_mode == "vision" and getattr(self, "_using_macos_vision", False):
+            return None
+        if shadow_mode == "onnx_cpu" and getattr(self, "_resolved_mode", None) == OCR_MODE_ONNX_CPU:
+            return None
+
+        self._shadow_init_attempted = True
+        try:
+            from module.ocr.shadow import OCRShadowComparator, RapidOCROnnxShadowEngine
+
+            if shadow_mode == "onnx_cpu":
+                machine = self._normalize_machine()
+                if sys.platform == "darwin" and machine == "arm64":
+                    self._disable_kleidiai_for_rapidocr()
+                engine = RapidOCROnnxShadowEngine()
+                shadow_label = "ONNX CPU"
+            else:
+                from module.ocr.macos_vision import MacOSVisionEngine, is_macos_vision_available
+
+                if not is_macos_vision_available():
+                    if self.logger is not None:
+                        self.logger.warning("已开启 OCR 影子比对，但当前环境不支持 Apple Vision，已跳过")
+                    return None
+                engine = MacOSVisionEngine()
+                shadow_label = "Apple Vision"
+
+            self._shadow_comparator = OCRShadowComparator(
+                engine,
+                shadow_label=shadow_label,
+                replace_fn=self._apply_replacements_quiet,
+                logger=self.logger,
+                save_diff_images=self._is_shadow_save_images_enabled(),
+                max_saved_images=self._get_shadow_max_images(),
+            )
+            return self._shadow_comparator
+        except Exception as e:
+            if self.logger is not None:
+                self.logger.warning(f"初始化 OCR 影子比对失败，不影响主 OCR：{e}")
+            return None
+
+    def _submit_shadow(self, img, recognition_only: bool, primary_results, elapsed_time: float):
+        """向影子比对器投递一帧数据；任何异常均静默处理，绝不影响主流程。"""
+        try:
+            comparator = self._ensure_shadow_comparator()
+            if comparator is None or not isinstance(primary_results, list):
+                return
+            comparator.submit(
+                img,
+                recognition_only=recognition_only,
+                primary_rows=primary_results,
+                primary_elapsed_s=elapsed_time,
+                primary_mode=getattr(self, "_resolved_mode", "unknown"),
+            )
+        except Exception:
+            pass
+
+    def _close_shadow(self):
+        comparator = getattr(self, "_shadow_comparator", None)
+        if comparator is not None:
+            self._shadow_comparator = None
+            try:
+                comparator.close()
+            except Exception:
+                pass
+        self._shadow_init_attempted = False
+
+    def _apply_replacements_quiet(self, results):
+        """供影子比对复用的纯字符串替换（不输出主 OCR 调试日志）。"""
+        if not results or self.replacements is None:
+            return results
+        direct = self.replacements.get("direct", {}) or {}
+        conditional = self.replacements.get("conditional", {}) or {}
+        for item in results:
+            if not isinstance(item, dict) or "txt" not in item:
+                continue
+            new_text = item["txt"]
+            for old_str, new_str in direct.items():
+                if old_str and old_str in new_text:
+                    new_text = new_text.replace(old_str, new_str)
+            for old_str, new_str in conditional.items():
+                if old_str and new_str not in new_text and old_str in new_text:
+                    new_text = new_text.replace(old_str, new_str)
+            item["txt"] = new_text
+        return results
+
     def convert_format(self, result):
         """转换OCR结果格式，返回统一的数据格式"""
         if result is None:
@@ -784,6 +1194,8 @@ class OCR:
         return [[item['box'], (item['txt'], item['score'])] for item in result]
 
     def _infer(self, img, recognition_only=False):
+        if getattr(self, "_using_macos_vision", False):
+            return self.ocr.infer(img, recognition_only=recognition_only)
         if not recognition_only:
             return self.ocr(img).to_json()
         # 已定位的单行可直接进入识别模型，避免孤立数字被检测器漏掉。
@@ -854,6 +1266,7 @@ class OCR:
                         self._slow_count = 0
 
                     results = self.replace_strings(original_dict)
+                    self._submit_shadow(img, recognition_only, results, elapsed_time)
                     # 成功路径最适合触发周期性回收：此时本轮 OCR 的业务处理已经完成，
                     # 主流程通常不会再需要 RapidOCR 生成的中间对象，可以优先压低峰值。
                     self._maybe_collect_garbage()
@@ -899,6 +1312,36 @@ class OCR:
                             return results
                         except Exception as onnx_e:
                             self.logger.error(f"ONNXRuntime 模式仍然失败: {onnx_e}")
+                            raise
+                    # MNN 执行失败时降级到 ONNXRuntime(CPU)
+                    if getattr(self, "_using_mnn", False) and not getattr(self, "_mnn_fallback", False):
+                        self.logger.warning(f"MNN OCR 执行失败: {e}，尝试降级到 ONNXRuntime(CPU)...")
+                        self._mnn_fallback = True
+                        self.exit_ocr()
+                        self.instance_ocr(force_onnx=True)
+                        try:
+                            original_dict = self._infer(img, recognition_only)
+                            self.logger.info("已切换到 ONNXRuntime(CPU) 模式")
+                            results = self.replace_strings(original_dict)
+                            self._maybe_collect_garbage()
+                            return results
+                        except Exception as onnx_e:
+                            self.logger.error(f"ONNXRuntime(CPU) 模式仍然失败: {onnx_e}")
+                            raise
+                    # Apple Vision 执行失败时降级到 RapidOCR CPU 模式
+                    if getattr(self, "_using_macos_vision", False) and not getattr(self, "_macos_vision_fallback", False):
+                        self.logger.warning(f"Apple Vision OCR 执行失败: {e}，尝试降级到 CPU 模式...")
+                        self._macos_vision_fallback = True
+                        self.exit_ocr()
+                        self.instance_ocr(force_cpu=True)
+                        try:
+                            original_dict = self._infer(img, recognition_only)
+                            self.logger.info("已切换到 CPU 模式")
+                            results = self.replace_strings(original_dict)
+                            self._maybe_collect_garbage()
+                            return results
+                        except Exception as cpu_e:
+                            self.logger.error(f"CPU 模式仍然失败: {cpu_e}")
                             raise
                     raise  # 其他异常继续抛出
 
